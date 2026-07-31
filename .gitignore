@@ -1,4 +1,5 @@
 build/
+backups/
 backup-before-*/
 *.o
 *.a
