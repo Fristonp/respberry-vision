@@ -313,6 +313,7 @@ int main(int argc, char **argv) {
     const double BALL_DIAM_CM = 2.0;
     if (axis.valid && axis.scale_cm_per_px > 0)
         det_cfg.expected_radius = BALL_DIAM_CM / axis.scale_cm_per_px / 2.0;
+    det_cfg.radius_tolerance = 0.45;
 
     std::cout << "[tracker] expected_radius=" << det_cfg.expected_radius
               << " axis.valid=" << axis.valid
@@ -333,7 +334,8 @@ int main(int argc, char **argv) {
         const cv::Point2d roi_offset = use_axis_roi ? axis_roi.offset : cv::Point2d(cfg.roi_margin, 0);
         det_cfg.use_track_line = true;
         det_cfg.track_line = cv::Vec3d(axis.a, axis.b, axis.c + axis.a * roi_offset.x + axis.b * roi_offset.y);
-        det_cfg.track_half_width_px = std::max(10.0, det_cfg.expected_radius * 0.60);
+        det_cfg.track_half_width_px =
+            std::max(18.0, det_cfg.expected_radius * 0.90);
         std::cout << "[tracker] Track band half-width=" << det_cfg.track_half_width_px << "px" << std::endl;
     }
 
@@ -356,6 +358,7 @@ int main(int argc, char **argv) {
     bool has_visual_track = false;
     double x_cm = 0.0, fps = 0.0, fps_alpha = 0.05;
     std::deque<double> measurement_window;
+    std::deque<double> radius_window;
     constexpr double kMaxStationaryDeadbandCm = 0.03;  // 0.3 mm
     constexpr double kDeadbandOffSpeedCmS = 2.0;
 
@@ -364,11 +367,16 @@ int main(int argc, char **argv) {
 
     int diag_frame = 0, diag_hits = 0;
     int missed_frames = 0;
-    constexpr int kMaxPredictionFrames = 5;
+    constexpr int kMaxPredictionFrames = 15;
     cv::Point2d pending_acquire_roi(0, 0);
     int pending_acquire_frames = 0;
     constexpr int kAcquireConfirmFrames = 2;
-    constexpr double kAcquireConfirmDistancePx = 32.0;
+    constexpr double kAcquireConfirmDistancePx = 12.0;
+    cv::Point2d pending_jump_roi(0, 0);
+    int pending_jump_frames = 0;
+    constexpr double kStationarySpeedPxS = 80.0;
+    constexpr double kLargeJumpResidualPx = 10.0;
+    constexpr double kJumpConfirmDistancePx = 10.0;
     uint64_t capture_sequence = 0;
     uint64_t dropped_capture_frames = 0;
     bool center_calibrating = false;
@@ -416,10 +424,39 @@ int main(int argc, char **argv) {
         DetectionConfig frame_det_cfg = det_cfg;
         if (has_prediction) {
             frame_det_cfg.max_displacement =
-                det_cfg.max_displacement + std::min(missed_frames, 3) * 18.0;
+                det_cfg.max_displacement + std::min(missed_frames, 8) * 6.0;
         }
         BallResult ball =
             detect_ball(gray, frame_det_cfg, search_pos_roi, has_prediction);
+        // When the track was nearly stationary, require two consecutive
+        // detections before accepting a large residual. This rejects isolated
+        // reflections without delaying normal motion by more than one frame.
+        if (ball.valid && has_prediction) {
+            const double residual = cv::norm(ball.center - search_pos_roi);
+            const double predicted_speed = cv::norm(visual_velocity_roi);
+            if (predicted_speed < kStationarySpeedPxS &&
+                residual > kLargeJumpResidualPx) {
+                const double confirm_distance =
+                    cv::norm(ball.center - pending_jump_roi);
+                if (pending_jump_frames > 0 &&
+                    confirm_distance <= kJumpConfirmDistancePx) {
+                    ++pending_jump_frames;
+                } else {
+                    pending_jump_roi = ball.center;
+                    pending_jump_frames = 1;
+                }
+                if (pending_jump_frames < 2) {
+                    ball.valid = false;
+                    ball.confidence = 0.0;
+                } else {
+                    pending_jump_frames = 0;
+                }
+            } else {
+                pending_jump_frames = 0;
+            }
+        } else if (!ball.valid) {
+            pending_jump_frames = 0;
+        }
         if (ball.valid && !has_prediction) {
             const double acquire_dist = cv::norm(ball.center - pending_acquire_roi);
             if (pending_acquire_frames > 0 &&
@@ -439,6 +476,20 @@ int main(int argc, char **argv) {
             pending_acquire_frames = 0;
         }
         if (ball.valid) {
+            if (ball.confidence >= 0.60 && ball.radius_px > 0.0) {
+                radius_window.push_back(ball.radius_px);
+                if (radius_window.size() > 15) radius_window.pop_front();
+                if (radius_window.size() == 15) {
+                    std::vector<double> radii(
+                        radius_window.begin(), radius_window.end());
+                    std::sort(radii.begin(), radii.end());
+                    const double median_radius = radii[radii.size() / 2];
+                    const double adjustment = std::clamp(
+                        median_radius - det_cfg.expected_radius, -0.15, 0.15);
+                    det_cfg.expected_radius = std::clamp(
+                        det_cfg.expected_radius + adjustment, 12.0, 40.0);
+                }
+            }
             if (has_visual_track) {
                 const double elapsed =
                     dt * static_cast<double>(missed_frames + 1);
@@ -473,6 +524,7 @@ int main(int argc, char **argv) {
                       << " dropped=" << dropped_capture_frames
                       << " conf=" << ball.confidence
                       << " radius=" << ball.radius_px
+                      << " expected=" << det_cfg.expected_radius
                       << " valid=" << ball.valid << "\n";
         }
 
@@ -598,6 +650,11 @@ int main(int argc, char **argv) {
                 has_visual_track = false;
                 visual_velocity_roi = cv::Point2d(0, 0);
                 measurement_window.clear();
+            } else if (state.filter_initialized) {
+                // Hold a continuous but increasingly conservative prediction
+                // through short detection gaps.
+                if (missed_frames > 2) state.filter.v *= 0.80;
+                state.last_confidence *= 0.90;
             }
             if (state.filter_initialized) {
                 const double speed = std::abs(state.filter.v);
