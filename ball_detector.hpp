@@ -6,9 +6,13 @@ struct DetectionConfig {
     int max_radius = 50;
     double circularity_min = 0.7;
     double expected_radius = 10.0;
-    bool use_expected_radius = false;
-    double radius_tolerance = 0.40;
-    double max_displacement = 100.0;
+    bool use_expected_radius = true;
+    double radius_tolerance = 0.35;
+    double max_displacement = 26.0;
+    // ax + by + c = 0 in ROI coordinates; candidates must stay in this band.
+    bool use_track_line = false;
+    cv::Vec3d track_line{0, 0, 0};
+    double track_half_width_px = 0.0;
 };
 
 struct BallResult {

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <iostream>
+#include <chrono>
 
 Serial::Serial()  = default;
 Serial::~Serial() { close(); }
@@ -12,7 +13,7 @@ Serial::~Serial() { close(); }
 bool Serial::open(const std::string &port, int baudrate) {
     fd_ = ::open(port.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
     if (fd_ < 0) {
-        std::cerr << "无法打开串口: " << port << std::endl;
+        std::cerr << "Cannot open serial port: " << port << std::endl;
         return false;
     }
 
@@ -22,7 +23,7 @@ bool Serial::open(const std::string &port, int baudrate) {
     termios options{};
     tcgetattr(fd_, &options);
 
-    speed_t speed = B9600;
+    speed_t speed = B115200;
     switch (baudrate) {
         case 4800:   speed = B4800;   break;
         case 9600:   speed = B9600;   break;
@@ -30,7 +31,7 @@ bool Serial::open(const std::string &port, int baudrate) {
         case 38400:  speed = B38400;  break;
         case 57600:  speed = B57600;  break;
         case 115200: speed = B115200; break;
-        default:     speed = B9600;   break;
+        default:     speed = B115200; break;
     }
     cfsetispeed(&options, speed);
     cfsetospeed(&options, speed);
@@ -53,7 +54,7 @@ bool Serial::open(const std::string &port, int baudrate) {
     tcsetattr(fd_, TCSANOW, &options);
     tcflush(fd_, TCIOFLUSH);
 
-    std::cout << "已连接 " << port << std::endl;
+    std::cout << "Serial connected: " << port << " @ " << baudrate << " baud" << std::endl;
     return true;
 }
 
@@ -75,6 +76,10 @@ void Serial::writeChar(char c) {
     if (fd_ >= 0) write(fd_, &c, 1);
 }
 
+void Serial::writeBytes(const void *data, size_t len) {
+    if (fd_ >= 0) write(fd_, data, len);
+}
+
 void Serial::write3digit(int num) {
     if (num < 0) num = 0;
     if (num > 999) num = 999;
@@ -83,36 +88,76 @@ void Serial::write3digit(int num) {
     writeChar(static_cast<char>('0' + (num % 10)));
 }
 
+// CRC-8, poly=0x07, init=0x00, no reflect, no final XOR
+uint8_t Serial::crc8(const uint8_t *data, size_t len) {
+    uint8_t crc = 0x00;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            if (crc & 0x80)
+                crc = (crc << 1) ^ 0x07;
+            else
+                crc <<= 1;
+        }
+    }
+    return crc;
+}
+
+// V2 protocol: 13-byte binary frame
+bool Serial::sendFrameV2(const FrameV2 &f) {
+    if (fd_ < 0) return false;
+
+    uint8_t buf[13];
+
+    // Sync header
+    buf[0] = 0xAA;
+    buf[1] = 0x55;
+
+    // seq (uint16 LE)
+    buf[2] = f.seq & 0xFF;
+    buf[3] = (f.seq >> 8) & 0xFF;
+
+    // timestamp_ms (uint32 LE)
+    buf[4] = f.timestamp_ms & 0xFF;
+    buf[5] = (f.timestamp_ms >> 8) & 0xFF;
+    buf[6] = (f.timestamp_ms >> 16) & 0xFF;
+    buf[7] = (f.timestamp_ms >> 24) & 0xFF;
+
+    // x_0.1mm (int16 LE)
+    buf[8] = f.x_0_1mm & 0xFF;
+    buf[9] = (f.x_0_1mm >> 8) & 0xFF;
+
+    // confidence (uint8)
+    buf[10] = f.confidence;
+
+    // flags (uint8)
+    buf[11] = f.flags;
+
+    // CRC-8 over bytes [2..11] (seq through flags, 10 bytes)
+    buf[12] = crc8(&buf[2], 10);
+
+    writeBytes(buf, 13);
+    return true;
+}
+
+// Legacy protocol (kept for backward compatibility)
 bool Serial::sendFrame(const Frame &f) {
     if (fd_ < 0) return false;
 
     unsigned char buf[19];
 
-    // Sync byte
     buf[0] = 0xAA;
-
-    // Flags
     buf[1] = f.flags;
 
-    // x_cm (float32 LE)
-    memcpy(&buf[2], &f.x_cm, 4);
-
-    // confidence (float32 LE)
-    memcpy(&buf[6], &f.confidence, 4);
-
-    // timestamp_us (uint32 LE)
+    memcpy(&buf[2],  &f.x_cm, 4);
+    memcpy(&buf[6],  &f.confidence, 4);
     memcpy(&buf[10], &f.timestamp_us, 4);
-
-    // v_cm_s (float32 LE)
     memcpy(&buf[14], &f.v_cm_s, 4);
 
-    // CRC8 = XOR of preceding 18 bytes
     unsigned char crc = 0;
-    for (int i = 0; i < 18; ++i) {
-        crc ^= buf[i];
-    }
+    for (int i = 0; i < 18; ++i) crc ^= buf[i];
     buf[18] = crc;
 
-    ssize_t written = write(fd_, buf, 19);
-    return (written == 19);
+    writeBytes(buf, 19);
+    return true;
 }
